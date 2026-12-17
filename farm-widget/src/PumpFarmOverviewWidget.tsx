@@ -53,21 +53,16 @@ type PumpTags = Partial<{
   flow_m3h: number | null;
   fuel_per_ml: number | null;
   energy_per_ml: number | null;
-  volume_today_ml: number;
-  fuel_today_l: number;
-  energy_today_kwh: number;
-  fuel_per_ml_today: number | null;
-  energy_per_ml_today: number | null;
-  today_date: string;
-  volume_total_ml: number;
 }>;
 
 interface Row {
   key: string;
   deviceId: string;
   appKey: string;
-  /** cumulative-ML tag (under appKey) the history chart diffs */
+  /** cumulative tags (under appKey) the history diffs over the chosen range */
   totalTag: string;
+  fuelTag: string | null;
+  energyTag: string | null;
   name: string;
   colour: string;
   tags: PumpTags;
@@ -90,27 +85,16 @@ function installsOf(d: DeviceMapEntry, apps: string[]): { appKey: string; label:
 }
 
 /** One lift-station motor's tags, mapped onto the pump-analysis tag shape. */
-function liftMotorTags(data: Record<string, unknown>, slug: string, now: number): PumpTags {
+function liftMotorTags(data: Record<string, unknown>, slug: string): PumpTags {
   const g = (k: string) => data[`${slug}_${k}`];
   const running = g("running") === true;
   const flowMlh = num(g("flow")) ?? 0;
   const power = num(g("power_kw"));
-  // volume_today counts until the app's next local-midnight rollover.
-  const reset = num(data.daily_reset_time);
-  const todayValid = reset != null && now < reset;
   return {
     state: running ? "ok" : "not_running",
     flow_m3h: running ? flowMlh * 1000 : null,
     energy_per_ml: running && power != null && flowMlh > 0 ? power / flowMlh : null,
-    volume_today_ml: todayValid ? num(g("volume_today")) ?? 0 : 0,
-    today_date: todayValid ? localToday() : "",
-    volume_total_ml: num(g("volume_total")) ?? undefined,
   };
-}
-
-function localToday(): string {
-  // en-CA formats as YYYY-MM-DD, matching the apps' today_date tag.
-  return new Date().toLocaleDateString("en-CA");
 }
 
 function statusOf(t: PumpTags, lastUpdated: number | null): Row["status"] {
@@ -139,6 +123,22 @@ const DEFAULT_PRICES: Prices = { diesel: 1.8, electricity: 0.3 };
 function dollarsPerMl(fuel: number | null, energy: number | null, p: Prices): number | null {
   if (fuel != null) return fuel * p.diesel;
   if (energy != null) return energy * p.electricity;
+  return null;
+}
+
+/** What a pump pumped and burned over the selected range. */
+interface Usage {
+  vol: number; // ML
+  fuel: number; // L
+  kwh: number;
+}
+const USAGE_KEYS = ["vol", "fuel", "kwh"] as const;
+
+/** Estimated $ spent over the range: diesel if the pump burned any, else electricity. */
+function usageCost(u: Usage | undefined, p: Prices): number | null {
+  if (!u) return null;
+  if (u.fuel > 0) return u.fuel * p.diesel;
+  if (u.kwh > 0) return u.kwh * p.electricity;
   return null;
 }
 
@@ -320,6 +320,8 @@ function Inner({ uiElement, ui_element_props }: { uiElement: { app_key?: string 
         deviceId: device.id,
         appKey: key,
         totalTag: "volume_total_ml",
+        fuelTag: "fuel_total_l",
+        energyTag: "energy_total_kwh",
         name: (perDevice.get(device.id) ?? 0) > 1 ? `${base} — ${label}` : base,
         colour: "",
         tags,
@@ -327,7 +329,6 @@ function Inner({ uiElement, ui_element_props }: { uiElement: { app_key?: string 
         status: statusOf(tags, lastUpdated),
       };
     });
-    const now = Date.now();
     const liftRows: Row[] = lifts.flatMap(({ device, appKey: key }) => {
       const data = (aggregatesByAgent[device.id]?.data?.[key] ?? {}) as Record<string, unknown>;
       const lastUpdated = updatedOf(device.id);
@@ -336,12 +337,14 @@ function Inner({ uiElement, ui_element_props }: { uiElement: { app_key?: string 
         .filter((k) => k.endsWith("_name") && typeof data[k] === "string")
         .map((k) => {
           const slug = k.slice(0, -"_name".length);
-          const tags = liftMotorTags(data, slug, now);
+          const tags = liftMotorTags(data, slug);
           return {
             key: `${device.id}:${key}:${slug}`,
             deviceId: device.id,
             appKey: key,
             totalTag: `${slug}_volume_total`,
+            fuelTag: null,
+            energyTag: `${slug}_energy_kwh`,
             name: `${base} — ${data[k] as string}`,
             colour: "",
             tags,
@@ -356,12 +359,16 @@ function Inner({ uiElement, ui_element_props }: { uiElement: { app_key?: string 
       .map((r, i) => ({ ...r, colour: palette[i % palette.length] }));
   }, [installs, lifts, aggregatesByAgent, dark]);
 
-  // ---- history: ML pumped per bucket, from each pump's cumulative total
+  // ---- history: ML pumped (and fuel / kWh used) over the selected range,
+  // from each pump's cumulative totals. Drives the cards, chart and table.
   const [rangeDays, setRangeDays] = useState(30);
   const top = useMemo(() => Date.now() + 60_000, [rangeDays]);
   const before = useMemo(() => generateSnowflakeIdAtTime(top), [top]);
   const after = useMemo(() => generateSnowflakeIdAtTime(top - rangeDays * DAY_MS), [top, rangeDays]);
-  const historyFields = useMemo(() => [...new Set(rows.map((r) => `${r.appKey}.${r.totalTag}`))], [rows]);
+  const historyFields = useMemo(
+    () => [...new Set(rows.flatMap((r) => [r.totalTag, r.fuelTag, r.energyTag].filter(Boolean).map((t) => `${r.appKey}.${t}`)))],
+    [rows],
+  );
   const maxPages = Math.ceil((rangeDays * DAY_MS) / WEEK_MS) * 4;
   const history = useMultiAgentChannelMessages<HistoryMessage["data"]>("tag_values", deviceIds, {
     initialBefore: before,
@@ -375,7 +382,7 @@ function Inner({ uiElement, ui_element_props }: { uiElement: { app_key?: string 
   const historyLoading = history.isFetching || (history.hasNextPage && (history.data?.pages.length ?? 0) < maxPages);
 
   const hourly = rangeDays === 1;
-  const buckets = useMemo<Bucket[]>(() => {
+  const { buckets, usage } = useMemo(() => {
     const step = hourly ? HOUR_MS : DAY_MS;
     const startOf = (t: number) => {
       const d = new Date(t);
@@ -388,7 +395,8 @@ function Inner({ uiElement, ui_element_props }: { uiElement: { app_key?: string 
     for (let s = first; s <= top; s += step) out.push({ start: s, values: {}, total: 0 });
     // A day bucket isn't exactly 24 h across DST; index by start time.
     const index = new Map(out.map((b, i) => [b.start, i]));
-    const series = new Map<string, { t: number; v: number }[]>();
+    const usage: Record<string, Usage> = {};
+    const series = new Map<string, { row: string; metric: keyof Usage; pts: { t: number; v: number }[] }>();
     const rowsByAgent = new Map<string, Row[]>();
     rows.forEach((r) => rowsByAgent.set(r.deviceId, [...(rowsByAgent.get(r.deviceId) ?? []), r]));
     for (const m of history.messages as HistoryMessage[]) {
@@ -397,12 +405,18 @@ function Inner({ uiElement, ui_element_props }: { uiElement: { app_key?: string 
       if (!agent || t == null) continue;
       for (const r of rowsByAgent.get(agent) ?? []) {
         const tags = m.data?.[r.appKey] as Record<string, unknown> | undefined;
-        const v = num(tags?.[r.totalTag]);
-        if (v == null) continue;
-        (series.get(r.key) ?? series.set(r.key, []).get(r.key)!).push({ t, v });
+        const tagOf = { vol: r.totalTag, fuel: r.fuelTag, kwh: r.energyTag };
+        for (const metric of USAGE_KEYS) {
+          const tag = tagOf[metric];
+          const v = tag ? num(tags?.[tag]) : null;
+          if (v == null) continue;
+          const sk = `${r.key}|${metric}`;
+          if (!series.has(sk)) series.set(sk, { row: r.key, metric, pts: [] });
+          series.get(sk)!.pts.push({ t, v });
+        }
       }
     }
-    for (const [k, pts] of series) {
+    for (const { row: k, metric, pts } of series.values()) {
       pts.sort((a, b) => a.t - b.t);
       // Diff against the running high-water mark, not the previous point, so
       // a total that dips (a bad 0, a restart) and recovers isn't counted twice.
@@ -411,49 +425,43 @@ function Inner({ uiElement, ui_element_props }: { uiElement: { app_key?: string 
         const d = pts[i].v - high;
         if (d <= 0) continue;
         high = pts[i].v;
+        // Same window as the chart, so the cards and table add up to its bars.
         const bi = index.get(startOf(pts[i].t));
         if (bi == null) continue;
+        const u = (usage[k] ??= { vol: 0, fuel: 0, kwh: 0 });
+        u[metric] += d;
+        if (metric !== "vol") continue;
         out[bi].values[k] = (out[bi].values[k] ?? 0) + d;
         out[bi].total += d;
       }
     }
-    return out;
+    return { buckets: out, usage };
   }, [history.messages, rows, top, rangeDays, hourly]);
-  const rangeTotal = buckets.reduce((s, b) => s + b.total, 0);
+  const rangeLabel = RANGES.find((r) => r.days === rangeDays)?.label ?? `${rangeDays}d`;
 
   const totals = useMemo(() => {
-    const today = localToday();
     let flow = 0, vol = 0, running = 0;
-    // Farm averages only over pumps that report that kind of usage, so a
-    // pump with no fuel data doesn't dilute litres per ML.
-    let fuelL = 0, fuelVol = 0, kwh = 0, kwhVol = 0;
+    // Farm $/ML only over pumps that report fuel or energy, so a pump with
+    // no usage data doesn't dilute it.
+    let cost = 0, costVol = 0;
     for (const r of rows) {
       if (r.status === "running") {
         running += 1;
         flow += num(r.tags.flow_m3h) ?? 0;
       }
-      if (r.tags.today_date !== today) continue;
-      const v = num(r.tags.volume_today_ml) ?? 0;
-      vol += v;
-      if (num(r.tags.fuel_per_ml_today) != null) { fuelL += num(r.tags.fuel_today_l) ?? 0; fuelVol += v; }
-      if (num(r.tags.energy_per_ml_today) != null) { kwh += num(r.tags.energy_today_kwh) ?? 0; kwhVol += v; }
-    }
-    for (const { device, appKey: key } of lifts) {
-      const data = (aggregatesByAgent[device.id]?.data?.[key] ?? {}) as Record<string, unknown>;
-      const reset = num(data.daily_reset_time);
-      if (reset == null || Date.now() >= reset) continue;
-      const e = num(data.energy_today_kwh) ?? 0, v = num(data.volume_today) ?? 0;
-      if (v > 0) { kwh += e; kwhVol += v; }
+      const u = usage[r.key];
+      if (!u) continue;
+      vol += u.vol;
+      const c = usageCost(u, prices);
+      if (c != null && u.vol > 0) { cost += c; costVol += u.vol; }
     }
     return {
       flowMlDay: (flow * 24) / 1000,
       vol,
       running,
-      today,
-      // farm-wide estimated $/ML today across every pump with usage data
-      dollarsPerMl: fuelVol + kwhVol > 0 ? (fuelL * prices.diesel + kwh * prices.electricity) / (fuelVol + kwhVol) : null,
+      dollarsPerMl: costVol > 0 ? cost / costVol : null,
     };
-  }, [rows, lifts, aggregatesByAgent, prices]);
+  }, [rows, usage, prices]);
 
   if (!isLoading && !hasDeviceMap) {
     return <p className="p-4 text-sm text-muted-foreground">Grant this dashboard access to the pump devices in its Devices (extended permissions) config.</p>;
@@ -461,41 +469,45 @@ function Inner({ uiElement, ui_element_props }: { uiElement: { app_key?: string 
 
   return (
     <div className="flex flex-col gap-3 p-1 text-sm text-foreground">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h2 className="text-base font-semibold">{title}</h2>
-        <span className="text-xs text-muted-foreground">Flow is estimated from each pump's speed, curve and assumed head</span>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="text-base font-semibold">{title}</h2>
+          <span className="text-xs text-muted-foreground">Flow is estimated from each pump's speed, curve and assumed head</span>
+        </div>
+        <div className="flex items-center gap-1" role="group" aria-label="Time range">
+          {RANGES.map((r) => (
+            <button
+              key={r.days}
+              type="button"
+              onClick={() => setRangeDays(r.days)}
+              aria-pressed={r.days === rangeDays}
+              className={`rounded-md border px-2 py-0.5 text-xs ${r.days === rangeDays ? "border-primary bg-primary text-primary-foreground" : "border-border bg-card text-foreground"}`}
+            >
+              {r.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       <div style={{ display: "grid", gap: 12, gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))" }}>
         <Stat label="Pumps running" value={`${totals.running} / ${rows.length}`} />
         <Stat label="Current flow" value={`${fmt(totals.flowMlDay, 1)} ML/day`} sub={`${fmt((totals.flowMlDay * 1000) / 24, 0)} m³/h`} />
-        <Stat label="Pumped today" value={`${fmt(totals.vol, 2)} ML`} />
         <Stat
-          label="Cost per ML today"
-          value={totals.dollarsPerMl != null ? `${money(totals.dollarsPerMl)}/ML` : "—"}
+          label={`Pumped (last ${rangeLabel})`}
+          value={historyLoading && totals.vol === 0 ? "…" : `${fmt(totals.vol, 2)} ML`}
+          sub={historyLoading ? "loading history…" : undefined}
+        />
+        <Stat
+          label={`Cost per ML (last ${rangeLabel})`}
+          value={totals.dollarsPerMl != null ? `${money(totals.dollarsPerMl)}/ML` : historyLoading ? "…" : "—"}
           sub={`est. at $${fmt(prices.diesel, 2)}/L diesel, $${fmt(prices.electricity, 2)}/kWh`}
         />
       </div>
 
       <div className="rounded-lg border border-border bg-card p-3">
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <div className="text-sm font-medium">Pumped</div>
-            <div className="text-xs text-muted-foreground">{fmt(rangeTotal, 1)} ML in the last {RANGES.find((r) => r.days === rangeDays)?.label}</div>
-          </div>
-          <div className="flex gap-1">
-            {RANGES.map((r) => (
-              <button
-                key={r.days}
-                type="button"
-                onClick={() => setRangeDays(r.days)}
-                aria-pressed={r.days === rangeDays}
-                className={`rounded-md border px-2 py-0.5 text-xs ${r.days === rangeDays ? "border-primary bg-primary text-primary-foreground" : "border-border bg-card text-foreground"}`}
-              >
-                {r.label}
-              </button>
-            ))}
-          </div>
+        <div className="mb-2">
+          <div className="text-sm font-medium">Pumped</div>
+          <div className="text-xs text-muted-foreground">{fmt(totals.vol, 1)} ML in the last {rangeLabel}</div>
         </div>
         <PumpedChart rows={rows} buckets={buckets} hourly={hourly} loading={historyLoading} />
         <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
@@ -512,7 +524,7 @@ function Inner({ uiElement, ui_element_props }: { uiElement: { app_key?: string 
         <table className="w-full border-collapse" style={{ tableLayout: "auto" }}>
           <thead>
             <tr className="text-left text-xs text-muted-foreground">
-              {["Pump", "Status", "Flow", "Pumped today", "$/ML now", "$/ML today", "Updated"].map((h, i) => (
+              {["Pump", "Status", "Flow", "Pumped", "$/ML now", "Avg $/ML", "Updated"].map((h, i) => (
                 <th key={h} className={`border-b border-border px-2 py-2 font-medium ${i >= 2 && i <= 5 ? "text-right" : ""}`}>{h}</th>
               ))}
             </tr>
@@ -528,7 +540,8 @@ function Inner({ uiElement, ui_element_props }: { uiElement: { app_key?: string 
             {rows.map((r) => {
               const t = r.tags;
               const live = r.status === "running";
-              const isToday = t.today_date === totals.today;
+              const u = usage[r.key];
+              const cost = usageCost(u, prices);
               const s = STATUS[r.status];
               return (
                 <tr key={r.key} className="border-b border-border last:border-0">
@@ -540,9 +553,9 @@ function Inner({ uiElement, ui_element_props }: { uiElement: { app_key?: string 
                     <span className={`whitespace-nowrap rounded px-2 py-0.5 text-xs ${s.cls}`} title={t.fault_text || undefined}>{s.label}</span>
                   </td>
                   <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">{live ? `${fmt(((num(t.flow_m3h) ?? 0) * 24) / 1000, 1)} ML/d` : "—"}</td>
-                  <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">{isToday ? `${fmt(num(t.volume_today_ml), 2)} ML` : "0.00 ML"}</td>
+                  <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">{u ? `${fmt(u.vol, 2)} ML` : historyLoading ? "…" : "—"}</td>
                   <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">{live ? money(dollarsPerMl(num(t.fuel_per_ml), num(t.energy_per_ml), prices)) : "—"}</td>
-                  <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">{isToday ? money(dollarsPerMl(num(t.fuel_per_ml_today), num(t.energy_per_ml_today), prices)) : "—"}</td>
+                  <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">{cost != null && u && u.vol > 0 ? money(cost / u.vol) : "—"}</td>
                   <td className="whitespace-nowrap px-2 py-2 text-xs text-muted-foreground">{ago(r.lastUpdated)}</td>
                 </tr>
               );
